@@ -1,4 +1,6 @@
-numpy 
+streamlit
 opencv-python-headless
+numpy
+pandas
+pillow
 imutils
-

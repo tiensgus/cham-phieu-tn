@@ -180,6 +180,62 @@ class Pen:
         self.dots(x + w + 1, x_end, y)
 
 
+def draw_guide(pen, s):
+    """Khung 'HƯỚNG DẪN TÔ PHIẾU' (phiếu A4 còn chỗ trống phía dưới khung đáp án).
+
+    Bố cục tính theo bề rộng khung (fx0..fx1) nên mẫu nào cũng nằm gọn trong khung:
+    các hình ví dụ canh sát lề phải, cách đều nhau; chữ hướng dẫn nằm bên trái và tự
+    thu nhỏ nếu dòng dài nhất chạm tới cụm hình ví dụ.
+    """
+    fx0, fx1 = s["fx0"], s["fx1"]
+    y0 = s["frame_bottom"] + 8
+    pad = 4.0                       # lề trong của khung
+    pen.rect(fx0, y0, fx1, y0 + 36)
+    pen.text(fx0 + pad, y0 + 6, "HƯỚNG DẪN TÔ PHIẾU", size=9, font="sansb")
+
+    lines = ("1. Dùng bút chì đen (2B) tô kín, đậm một ô tròn cho mỗi câu.",
+             "2. Muốn đổi đáp án: tẩy sạch ô đã tô rồi tô ô khác.",
+             "3. Không tô nhiều hơn một ô cho một câu; không tô ngoài số câu của đề.")
+
+    # --- cụm 4 hình ví dụ: canh sát lề phải khung ---------------------------------
+    kinds = (("full", "Đúng"), ("tick", "Sai"), ("dot", "Sai"), ("half", "Sai"))
+    r_ex, pitch, right_margin = 2.6, 17.0, 10.0
+    last_cx = fx1 - right_margin
+    first_cx = last_cx - pitch * (len(kinds) - 1)
+
+    # --- chữ hướng dẫn: vừa chỗ bên trái cụm ví dụ ---------------------------------
+    size, scale = 8.0, 82
+    avail = (first_cx - r_ex - 4.0) - (fx0 + pad)            # bề rộng chữ tối đa (mm)
+    widest = max(pdfmetrics.stringWidth(t, pen.f["sans"], size) * scale / 100 / MM for t in lines)
+    if widest > avail:
+        size *= avail / widest
+    for k, t in enumerate(lines):
+        pen.text(fx0 + pad, y0 + 13 + 6 * k, t, size=size)
+
+    for i, (kind, lab) in enumerate(kinds):
+        cx, cy = first_cx + i * pitch, y0 + 16
+        pen.c.setLineWidth(0.5)
+        pen.c.setStrokeGray(0)
+        pen.c.circle(pen.X(cx), pen.Y(cy), r_ex * MM, stroke=1, fill=0)
+        if kind == "full":
+            pen.c.setFillGray(0.1)
+            pen.c.circle(pen.X(cx), pen.Y(cy), r_ex * MM, stroke=0, fill=1)
+        elif kind == "tick":
+            pen.line(cx - 2, cy, cx - 0.6, cy + 1.6, 0.8)
+            pen.line(cx - 0.6, cy + 1.6, cx + 2.2, cy - 2, 0.8)
+        elif kind == "dot":
+            pen.c.setFillGray(0.1)
+            pen.c.circle(pen.X(cx), pen.Y(cy), 0.7 * MM, stroke=0, fill=1)
+        else:
+            pen.c.setFillGray(0.1)
+            p = pen.c.beginPath()
+            p.moveTo(pen.X(cx - r_ex), pen.Y(cy))
+            p.arcTo(pen.X(cx - r_ex), pen.Y(cy - r_ex), pen.X(cx + r_ex), pen.Y(cy + r_ex), 180, 180)
+            p.close()
+            pen.c.drawPath(p, stroke=0, fill=1)
+        pen.text(cx, cy + 7, lab, size=7.5, anchor="c")
+
+
 def draw_sheet(pen, s):
     n, W, H = s["n"], s["W"], s["H"]
     fx0, fx1 = s["fx0"], s["fx1"]
@@ -234,35 +290,7 @@ def draw_sheet(pen, s):
     # ---- hướng dẫn tô (phiếu A4 còn chỗ trống) --------------------------------------------
     free = H - 14 - s["frame_bottom"]
     if free >= 45:
-        y0 = s["frame_bottom"] + 8
-        pen.rect(fx0, y0, fx1, y0 + 36)
-        pen.text(fx0 + 4, y0 + 6, "HƯỚNG DẪN TÔ PHIẾU", size=9, font="sansb")
-        pen.text(fx0 + 4, y0 + 13, "1. Dùng bút chì đen (2B) tô kín, đậm một ô tròn cho mỗi câu.", size=8)
-        pen.text(fx0 + 4, y0 + 19, "2. Muốn đổi đáp án: tẩy sạch ô đã tô rồi tô ô khác.", size=8)
-        pen.text(fx0 + 4, y0 + 25, "3. Không tô nhiều hơn một ô cho một câu; không tô ngoài số câu của đề.", size=8)
-        ex = fx0 + 100
-        for i, (kind, lab) in enumerate((("full", "Đúng"), ("tick", "Sai"), ("dot", "Sai"), ("half", "Sai"))):
-            cx, cy = ex + i * 20, y0 + 16
-            pen.c.setLineWidth(0.5)
-            pen.c.setStrokeGray(0)
-            pen.c.circle(pen.X(cx), pen.Y(cy), 2.6 * MM, stroke=1, fill=0)
-            if kind == "full":
-                pen.c.setFillGray(0.1)
-                pen.c.circle(pen.X(cx), pen.Y(cy), 2.6 * MM, stroke=0, fill=1)
-            elif kind == "tick":
-                pen.line(cx - 2, cy, cx - 0.6, cy + 1.6, 0.8)
-                pen.line(cx - 0.6, cy + 1.6, cx + 2.2, cy - 2, 0.8)
-            elif kind == "dot":
-                pen.c.setFillGray(0.1)
-                pen.c.circle(pen.X(cx), pen.Y(cy), 0.7 * MM, stroke=0, fill=1)
-            else:
-                pen.c.setFillGray(0.1)
-                p = pen.c.beginPath()
-                p.moveTo(pen.X(cx - 2.6), pen.Y(cy))
-                p.arcTo(pen.X(cx - 2.6), pen.Y(cy - 2.6), pen.X(cx + 2.6), pen.Y(cy + 2.6), 180, 180)
-                p.close()
-                pen.c.drawPath(p, stroke=0, fill=1)
-            pen.text(cx, cy + 7, lab, size=7.5, anchor="c")
+        draw_guide(pen, s)
     elif free >= 8 and H > 200:
         pen.text(fx0, s["frame_bottom"] + 6,
                  "Tô kín, đậm MỘT ô tròn cho mỗi câu. Muốn đổi đáp án: tẩy sạch rồi tô lại.", size=7.5)

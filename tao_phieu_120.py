@@ -25,6 +25,7 @@ from reportlab.pdfgen import canvas
 
 PX = 72 / 25.4 / 8.672          # 1 px của ảnh mẫu -> point
 PW, PH = A4
+FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
 
 
 def X(v):
@@ -61,27 +62,33 @@ FONT_CANDIDATES = {
                "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
                "/usr/share/fonts/dejavu/DejaVuSerif-Bold.ttf"],
 }
+###############################
+def register_fonts():
+    pdfmetrics.registerFont(TTFont("Sans", os.path.join(FONT_DIR, "NotoSans-Regular.ttf")))
+    pdfmetrics.registerFont(TTFont("SansB", os.path.join(FONT_DIR, "NotoSans-Bold.ttf")))
+    return {"sans": "Sans", "sansb": "SansB"}
 
+###############################
 
-def register_fonts(sans=None, sansb=None, serifb=None):
-    chosen = {"sans": sans, "sansb": sansb, "serifb": serifb}
-    names = {}
-    for key, path in chosen.items():
-        if not path:
-            path = next((p for p in FONT_CANDIDATES[key] if os.path.exists(p)), None)
-        if not path:
-            try:                                   # DejaVu đi kèm matplotlib (nếu có)
-                import matplotlib
-                d = os.path.join(matplotlib.get_data_path(), "fonts", "ttf")
-                path = os.path.join(d, {"sans": "DejaVuSans.ttf", "sansb": "DejaVuSans-Bold.ttf",
-                                        "serifb": "DejaVuSerif-Bold.ttf"}[key])
-            except Exception:
-                path = None
-        if not path or not os.path.exists(path):
-            raise SystemExit(f"Không tìm thấy font cho '{key}'. Hãy dùng --{key.replace('b', '-bold')} <đường dẫn .ttf>")
-        pdfmetrics.registerFont(TTFont("PTN-" + key, path))
-        names[key] = "PTN-" + key
-    return names
+#def register_fonts(sans=None, sansb=None, serifb=None):
+#    chosen = {"sans": sans, "sansb": sansb, "serifb": serifb}
+#    names = {}
+#    for key, path in chosen.items():
+#        if not path:
+#            path = next((p for p in FONT_CANDIDATES[key] if os.path.exists(p)), None)
+#        if not path:
+#            try:                                   # DejaVu đi kèm matplotlib (nếu có)
+#                import matplotlib
+#                d = os.path.join(matplotlib.get_data_path(), "fonts", "ttf")
+#                path = os.path.join(d, {"sans": "DejaVuSans.ttf", "sansb": "DejaVuSans-Bold.ttf",
+#                                        "serifb": "DejaVuSerif-Bold.ttf"}[key])
+#            except Exception:
+#                path = None
+#        if not path or not os.path.exists(path):
+#            raise SystemExit(f"Không tìm thấy font cho '{key}'. Hãy dùng --{key.replace('b', '-bold')} <đường dẫn .ttf>")
+#        pdfmetrics.registerFont(TTFont("PTN-" + key, path))
+#        names[key] = "PTN-" + key
+#    return names
 
 
 # ----------------------------------------------------------------------------

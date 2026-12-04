@@ -38,6 +38,8 @@ BLOCK_PITCH = 66.0                  # khoảng cách giữa 2 hàng khối
 BUB_DX = [8.5, 14.7, 20.9, 27.1]    # tâm ô A,B,C,D so với tâm số câu
 LABEL_OFF = 12.8                    # từ giữa cột tới tâm số câu
 ANS_R, ID_R, ID_PITCH = 2.0, 1.7, 4.7
+LETTER_DY = 6.0                     # hàng chữ A B C D: cách mép trên khối bao nhiêu mm
+                                    # (hàng ô đầu tiên nằm ở +11; tăng số này = chữ sát vòng tròn hơn)
 YA0 = 72.0                          # mép trên khung đáp án
 ID_Y_TITLE, ID_Y_NOTE, ID_Y_DIGITS, ID_Y0 = 30.3, 33.6, 37.4, 42.2
 SBD_X0, MADE_X0 = 91.5, 147.5       # mép trái lưới số báo danh / mã đề
@@ -65,7 +67,7 @@ def spec(n):
         for br in range(R):
             r0 = YA0 + br * BLOCK_PITCH
             markers.append((lx, r0 + 4, 2.8))
-            letters += [(a, x, r0 + 7.8) for a, x in zip("ABCD", bx)]
+            letters += [(a, x, r0 + LETTER_DY) for a, x in zip("ABCD", bx)]
             b = col * R + br
             for i in range(10):
                 q = b * 10 + i + 1

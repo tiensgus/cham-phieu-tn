@@ -11,6 +11,7 @@ rồi thêm vào dict LAYOUTS. Dùng mục "Kiểm tra căn chỉnh" trong app �
 Bản này: tự nhận diện mẫu phiếu (dựa vào các ô vuông đen định vị) và tự xoay ảnh
 về đúng chiều, nên không còn lỗi chọn nhầm mẫu làm ảnh bị bóp méo / lệch.
 """
+import hashlib
 import io
 import zipfile
 
@@ -405,7 +406,7 @@ def to_jpg(img):
 
 
 def show(img, caption=None):
-    st.image(cv2.cvtColor(img, cv2.COLOR_BGR2RGB), caption=caption, width='stretch')
+    st.image(cv2.cvtColor(img, cv2.COLOR_BGR2RGB), caption=caption, use_container_width=True)
 
 
 def overlay_grid(img, L):
@@ -481,6 +482,104 @@ def n_q_input(slot, L, lid):
         return int(st.number_input("Số câu của đề", min_value=1, max_value=L["n_q"],
                                    value=L["n_q"], step=1, key=f"nq_{lid}",
                                    help="Chỉ chấm các câu từ 1 đến số này."))
+
+
+def file_sig(data):
+    return hashlib.md5(data).hexdigest()
+
+
+def grade_batch(files, L, key, key_sheet, n_q, rotation, dark_level, fill_thr):
+    """Chấm lần lượt các phiếu học sinh, có thanh tiến trình.
+
+    Mỗi phiếu chỉ giữ ảnh kết quả dạng JPG nén (~0,5 MB) thay vì ảnh nguyên kích thước
+    (~6-12 MB) để 50 phiếu không làm đầy bộ nhớ."""
+    total_files = len(files)
+    bar = st.progress(0.0, text=f"Đang chấm 0/{total_files} phiếu...")
+    sheets = []
+    for i, f in enumerate(files):
+        bar.progress(i / total_files, text=f"Đang chấm {i + 1}/{total_files}: {f.name}")
+        img, n_mk, _ = fit_sheet(load_image(f.getvalue()), L, rotation)   # đúng mẫu của phiếu đáp án
+        stu = read_sheet(img, L, dark_level, fill_thr)
+        out, ok, bad, total, score = grade(img, L, stu, key, n_q)
+
+        notes = []
+        if key_sheet["made"] and stu["made"] != key_sheet["made"]:
+            notes.append(("warning", "Mã đề của học sinh khác mã đề của phiếu đáp án!"))
+        if not marker_ok(n_mk, L):
+            notes.append(("info", "Không căn chỉnh được phiếu (hoặc phiếu khác mẫu với phiếu đáp án), "
+                                  "kết quả có thể kém chính xác."))
+        blank = [q for q in range(1, n_q + 1) if key[q] and not stu["marks"][q]]
+        multi = [q for q in range(1, n_q + 1) if len(stu["marks"][q]) > 1]
+        stray = [q for q in range(n_q + 1, L["n_q"] + 1) if stu["marks"][q]]
+        if blank:
+            notes.append(("info", "Bỏ trống câu: " + fmt_q(blank)))
+        if multi:
+            notes.append(("warning", "Tô nhiều ô ở câu: " + fmt_q(multi)))
+        if stray:
+            notes.append(("warning", f"Tô ngoài phạm vi đề ({n_q} câu), không tính điểm: " + fmt_q(stray)))
+        sheets.append({"name": f.name, "jpg": to_jpg(out), "ok": ok, "bad": bad, "total": total,
+                       "score": score, "sbd": stu["sbd"], "made": stu["made"], "notes": notes})
+    bar.progress(1.0, text=f"Đã chấm xong {total_files} phiếu")
+    bar.empty()
+
+    df = pd.DataFrame([{"Tệp": s["name"], "Số báo danh": s["sbd"], "Mã đề": s["made"],
+                        "Đúng": s["ok"], "Sai": s["bad"], "Tổng": s["total"], "Điểm": s["score"]}
+                       for s in sheets])
+    csv = df.to_csv(index=False).encode("utf-8-sig")
+    buf, seen = io.BytesIO(), {}
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:           # JPG đã nén sẵn nên không nén lại
+        for s in sheets:
+            base = s["name"].rsplit(".", 1)[0]
+            seen[base] = seen.get(base, 0) + 1                          # trùng tên thì thêm số, khỏi ghi đè
+            z.writestr(f"da_cham_{base}.jpg" if seen[base] == 1 else f"da_cham_{base}_{seen[base]}.jpg",
+                       s["jpg"])
+        z.writestr("bang_diem.csv", csv)
+    return {"sheets": sheets, "df": df, "csv": csv, "zip": buf.getvalue()}
+
+
+def _step(delta, n):
+    """Nút ◀ ▶: chuyển sang phiếu trước / sau (chạy dạng callback)."""
+    st.session_state["view_idx"] = (st.session_state.get("view_idx", 0) + delta) % n
+
+
+def render_batch(batch):
+    sheets, n = batch["sheets"], len(batch["sheets"])
+
+    st.divider()
+    st.subheader("Bước 3 : Tải xuống Phiếu Trả Lời Trắc Nghiệm vừa chấm")
+    st.dataframe(batch["df"], use_container_width=True, hide_index=True)
+    if n == 1:
+        st.download_button("⬇️ Tải xuống phiếu đã chấm", sheets[0]["jpg"],
+                           file_name=f"da_cham_{sheets[0]['name'].rsplit('.', 1)[0]}.jpg",
+                           mime="image/jpeg")
+    else:
+        st.download_button("⬇️ Tải xuống tất cả phiếu đã chấm (ZIP)", batch["zip"],
+                           file_name="phieu_da_cham.zip", mime="application/zip")
+    st.download_button("⬇️ Tải bảng điểm (CSV)", batch["csv"],
+                       file_name="bang_diem.csv", mime="text/csv")
+
+    # ---- xem từng phiếu ----
+    st.divider()
+    st.subheader(f"Xem từng phiếu ({n} phiếu)")
+    if st.session_state.get("view_idx", 0) >= n:
+        st.session_state["view_idx"] = 0
+    c_prev, c_sel, c_next = st.columns([1, 5, 1])
+    c_prev.button("◀ Trước", on_click=_step, args=(-1, n), disabled=n == 1, use_container_width=True)
+    c_next.button("Sau ▶", on_click=_step, args=(1, n), disabled=n == 1, use_container_width=True)
+    idx = c_sel.selectbox("Chọn phiếu", range(n), key="view_idx", label_visibility="collapsed",
+                          format_func=lambda i: f"{i + 1}/{n}  •  {sheets[i]['name']}  •  "
+                                                f"{sheets[i]['score']:g} điểm")
+    s = sheets[idx]
+    c1, c2 = st.columns([3, 1])
+    with c1:
+        st.image(s["jpg"], caption=f"{idx + 1}/{n}: {s['name']}", use_container_width=True)
+    with c2:
+        st.metric("Điểm (thang 10)", f"{s['score']:g}")
+        st.write(f"✅ Đúng: **{s['ok']}**  \n❌ Sai: **{s['bad']}**  \n📋 Tổng: **{s['total']}**")
+        if s["sbd"] or s["made"]:
+            st.write(f"Số báo danh: `{s['sbd']}`  \nMã đề: `{s['made']}`")
+        for level, text in s["notes"]:
+            getattr(st, level)(text)
 
 
 def main():
@@ -573,61 +672,23 @@ def main():
         st.warning("Hãy tải lên phiếu đáp án ở Bước 1 trước.")
         return
     if not stu_files:
+        st.session_state.pop("batch", None)
         return
 
-    results, outputs = [], []
-    for f in stu_files:
-        img, n_mk, _ = fit_sheet(load_image(f.getvalue()), L, rotation)   # dùng đúng mẫu của phiếu đáp án
-        stu = read_sheet(img, L, dark_level, fill_thr)
-        out, ok, bad, total, score = grade(img, L, stu, key, n_q)
-        results.append({"Tệp": f.name, "Số báo danh": stu["sbd"], "Mã đề": stu["made"],
-                        "Đúng": ok, "Sai": bad, "Tổng": total, "Điểm": score})
-        outputs.append((f.name, out))
-
-        st.divider()
-        c1, c2 = st.columns([3, 1])
-        with c1:
-            show(out, caption=f.name)
-        with c2:
-            st.metric("Điểm (thang 10)", f"{score:g}")
-            st.write(f"✅ Đúng: **{ok}**  \n❌ Sai: **{bad}**  \n📋 Tổng: **{total}**")
-            if stu["sbd"] or stu["made"]:
-                st.write(f"Số báo danh: `{stu['sbd']}`  \nMã đề: `{stu['made']}`")
-            if key_sheet["made"] and stu["made"] != key_sheet["made"]:
-                st.warning("Mã đề của học sinh khác mã đề của phiếu đáp án!")
-            if not marker_ok(n_mk, L):
-                st.info("Không căn chỉnh được phiếu (hoặc phiếu khác mẫu với phiếu đáp án), "
-                        "kết quả có thể kém chính xác.")
-            blank = [q for q in range(1, n_q + 1) if key[q] and not stu["marks"][q]]
-            multi = [q for q in range(1, n_q + 1) if len(stu["marks"][q]) > 1]
-            stray = [q for q in range(n_q + 1, L["n_q"] + 1) if stu["marks"][q]]
-            if blank:
-                st.info("Bỏ trống câu: " + fmt_q(blank))
-            if multi:
-                st.warning("Tô nhiều ô ở câu: " + fmt_q(multi))
-            if stray:
-                st.warning(f"Tô ngoài phạm vi đề ({n_q} câu), không tính điểm: " + fmt_q(stray))
+    # Chỉ chấm lại khi dữ liệu hoặc cài đặt thay đổi. Bấm xem phiếu khác (◀ ▶) không chấm lại.
+    sig = (file_sig(key_file.getvalue()), lid, n_q, rotation, dark_level, fill_thr,
+           tuple((f.name, file_sig(f.getvalue())) for f in stu_files))
+    batch = st.session_state.get("batch")
+    if batch is None or batch["sig"] != sig:
+        batch = grade_batch(stu_files, L, key, key_sheet, n_q, rotation, dark_level, fill_thr)
+        batch["sig"] = sig
+        st.session_state["batch"] = batch
+        st.session_state["view_idx"] = 0
 
     # ---------------- Bước 3 ----------------
-    st.divider()
-    st.subheader("Bước 3 : Tải xuống Phiếu Trả Lời Trắc Nghiệm vừa chấm")
-    df = pd.DataFrame(results)
-    st.dataframe(df, width='stretch', hide_index=True)
-    if len(outputs) == 1:
-        name, out = outputs[0]
-        st.download_button("⬇️ Tải xuống phiếu đã chấm", to_jpg(out),
-                           file_name=f"da_cham_{name.rsplit('.', 1)[0]}.jpg", mime="image/jpeg")
-    else:
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-            for name, out in outputs:
-                z.writestr(f"da_cham_{name.rsplit('.', 1)[0]}.jpg", to_jpg(out))
-            z.writestr("bang_diem.csv", df.to_csv(index=False).encode("utf-8-sig"))
-        st.download_button("⬇️ Tải xuống tất cả phiếu đã chấm (ZIP)", buf.getvalue(),
-                           file_name="phieu_da_cham.zip", mime="application/zip")
-    st.download_button("⬇️ Tải bảng điểm (CSV)", df.to_csv(index=False).encode("utf-8-sig"),
-                       file_name="bang_diem.csv", mime="text/csv")
+    render_batch(batch)
 
 
 if __name__ == "__main__":
     main()
+    

@@ -250,13 +250,98 @@ def align_sheet(img, L):
     return _align_markers(img, L) if L["align"] == "markers" else _align_paper(img, L)
 
 
-def fit_sheet(img, L, rotation=AUTO):
+# ---- Tự tìm, làm phẳng và cắt tờ phiếu trong ảnh chụp (iPhone, có nền xung quanh) ----
+def _order_quad(p):
+    """Sắp 4 đỉnh: trái-trên, phải-trên, phải-dưới, trái-dưới (theo chiều kim đồng hồ),
+    đúng cả khi tờ giấy bị xoay nghiêng nhiều."""
+    p = np.asarray(p, np.float32).reshape(4, 2)
+    c = p.mean(0)
+    p = p[np.argsort(np.arctan2(p[:, 1] - c[1], p[:, 0] - c[0]))]
+    return np.roll(p, -int(np.argmin(p.sum(1))), axis=0)
+
+
+def _quad_sides(q):
+    wd = (np.linalg.norm(q[1] - q[0]) + np.linalg.norm(q[2] - q[3])) / 2
+    ht = (np.linalg.norm(q[3] - q[0]) + np.linalg.norm(q[2] - q[1])) / 2
+    return wd, ht
+
+
+def _quad_ok(q, shape):
+    """Tứ giác có giống một tờ giấy A4/A5 không: đủ lớn, gần lồi, các góc ~90°, tỉ lệ cạnh ~1,41."""
+    h, w = shape[:2]
+    if not (0.12 * w * h <= cv2.contourArea(q.reshape(-1, 1, 2)) <= 0.985 * w * h):
+        return False
+    for i in range(4):
+        v1, v2 = q[i - 1] - q[i], q[(i + 1) % 4] - q[i]
+        cosang = float(v1 @ v2) / (np.linalg.norm(v1) * np.linalg.norm(v2) + 1e-9)
+        if not 50 <= np.degrees(np.arccos(np.clip(cosang, -1, 1))) <= 130:
+            return False
+    wd, ht = _quad_sides(q)
+    return 1.15 <= max(wd, ht) / max(min(wd, ht), 1e-6) <= 1.8
+
+
+def paper_quads(img, max_n=3):
+    """Tìm các ứng viên tờ giấy trong ảnh. Trả về danh sách tứ giác (4x2, toạ độ ảnh gốc).
+
+    Hai cách: (1) tách vùng sáng bằng ngưỡng Otsu (giấy trắng trên nền tối);
+    (2) dùng đường biên (nền sáng gần màu giấy). Mỗi cách lấy vài vùng lớn nhất,
+    bao lồi rồi xấp xỉ thành tứ giác."""
+    h, w = img.shape[:2]
+    sc = min(1.0, 1000.0 / max(h, w))
+    small = cv2.resize(img, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA) if sc < 1 else img
+    gray = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (7, 7), 0)
+    close = np.ones((15, 15), np.uint8)
+    _, m1 = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    m2 = cv2.dilate(cv2.Canny(gray, 20, 60), np.ones((5, 5), np.uint8))
+    masks = [cv2.morphologyEx(m, cv2.MORPH_CLOSE, close) for m in (m1, m2)]
+    min_area = 0.12 * small.shape[0] * small.shape[1]
+    quads = []
+    for m in masks:
+        cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for c in sorted(cnts, key=cv2.contourArea, reverse=True)[:3]:
+            if cv2.contourArea(c) < min_area:
+                break
+            hull = cv2.convexHull(c)
+            peri, q = cv2.arcLength(hull, True), None
+            for eps in (0.01, 0.02, 0.03, 0.045, 0.06):
+                ap = cv2.approxPolyDP(hull, eps * peri, True)
+                if len(ap) == 4:
+                    q = ap.reshape(4, 2)
+                    break
+            if q is None:
+                q = cv2.boxPoints(cv2.minAreaRect(hull))
+            q = _order_quad(q) / sc
+            if _quad_ok(q, img.shape) and not any(np.abs(q - o).max() < 0.02 * max(h, w) for o in quads):
+                quads.append(q)
+    return quads[:max_n]
+
+
+def warp_paper(img, q, L):
+    """Cắt tờ giấy theo tứ giác q và nắn thẳng về khổ của mẫu L (hoặc khổ xoay ngang/dọc
+    nếu tờ giấy đang nằm xoay 90° trong ảnh; việc xoay lại do fit_sheet lo)."""
+    W, H = L["size"]
+    wd, ht = _quad_sides(q)
+    tw, th = (W, H) if (wd >= ht) == (W >= H) else (H, W)
+    f = min(1.0, 1.5 * max(tw, th) / max(wd, ht))        # thu nhỏ trước để khỏi răng cưa
+    if f < 1.0:
+        img = cv2.resize(img, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
+        q = q * f
+    dst = np.float32([[0, 0], [tw, 0], [tw, th], [0, th]])
+    M = cv2.getPerspectiveTransform(np.float32(q), dst)
+    return cv2.warpPerspective(img, M, (tw, th), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
+def _looks_like_photo(img, quads):
+    """Tờ giấy chỉ chiếm phần nhỏ của khung ảnh -> ảnh chụp có nền; nên cắt trước khi căn chỉnh."""
+    return bool(quads) and cv2.contourArea(quads[0].reshape(-1, 1, 2)) < 0.7 * img.shape[0] * img.shape[1]
+
+
+def _fit_rot(img, L, rotation=AUTO):
     """Căn phiếu theo mẫu L và tự chọn góc xoay đúng.
 
     Ảnh có cùng hướng (dọc/ngang) với mẫu -> thử 0° và 180°;
     khác hướng -> thử 90° và 270°. Chọn góc cho nhiều ô định vị khớp nhất.
-    Trả về (ảnh đã nắn, số ô định vị khớp, góc xoay đã dùng).
-    """
+    Trả về (ảnh đã nắn, số ô định vị khớp, góc xoay đã dùng)."""
     if rotation != AUTO:
         out, n = align_sheet(rotate(img, rotation), L)
         return out, n, rotation
@@ -278,28 +363,79 @@ def marker_ok(n_mk, L):
     return n_mk >= 4
 
 
-def detect_layout(img, rotation=AUTO):
-    """Thử mọi mẫu có ô định vị, chọn mẫu có tỉ lệ ô định vị khớp cao nhất.
-    Trả về (id mẫu, ảnh đã nắn, số ô khớp, góc xoay, điểm 0..1) hoặc None."""
+def fit_sheet(img, L, rotation=AUTO, prefer_crop=None):
+    """Đưa ảnh về đúng khung chuẩn của mẫu L: (tự tìm và cắt tờ giấy nếu cần) + xoay + nắn.
+
+    prefer_crop: None = tự đoán (ảnh có nền xung quanh thì cắt tờ giấy trước);
+    True / False = thử có / không cắt trước (dùng kết quả của phiếu đáp án cho nhanh).
+    Phương án thử trước mà chưa đủ ô định vị khớp thì thử tiếp phương án còn lại.
+    Trả về (ảnh đã nắn, số ô định vị khớp, góc xoay, đã cắt tờ giấy hay chưa)."""
+    if L["align"] != "markers":
+        out, n, r = _fit_rot(img, L, rotation)
+        return out, n, r, False
+    cache = []
+
+    def quads():
+        if not cache:
+            cache.append(paper_quads(img))
+        return cache[0]
+
+    if prefer_crop is None:
+        prefer_crop = _looks_like_photo(img, quads())
+
+    def raw():
+        yield False, img
+
+    def crops():
+        for q in quads():
+            yield True, warp_paper(img, q, L)
+
     best = None
-    for lid, L in LAYOUTS.items():
-        if L["align"] != "markers":
-            continue
-        out, n, r = fit_sheet(img, L, rotation)
-        score = n / len(L["markers"])
-        if best is None or (score, n) > (best[4], best[2]):
-            best = (lid, out, n, r, score)
-    if best is None or not marker_ok(best[2], LAYOUTS[best[0]]):
-        return None
+    for gen in ((crops, raw) if prefer_crop else (raw, crops)):
+        for cropped, cand in gen():
+            out, n, r = _fit_rot(cand, L, rotation)
+            if best is None or n > best[1]:
+                best = (out, n, r, cropped)
+            if marker_ok(best[1], L):
+                return best
     return best
+
+
+def detect_layout(img, rotation=AUTO):
+    """Thử mọi mẫu có ô định vị, chọn mẫu khớp được nhiều ô định vị nhất (trong các mẫu có
+    ít nhất 60% ô khớp). Trả về (id mẫu, ảnh đã nắn, số ô khớp, góc xoay, điểm 0..1,
+    đã cắt tờ giấy) hoặc None.
+
+    Chống nhận nhầm: phiếu nào cũng có 4 ô vuông ở góc, nên mẫu chỉ có 4 ô định vị (vd. phiếu 40
+    câu) rất dễ 'khớp' khi mẫu thật bị lệch nhẹ. Nếu mẫu được chọn chỉ khớp 4 ô mà có mẫu khác
+    khớp từ 5 ô trở lên thì coi là chưa đủ tin cậy."""
+    quads = paper_quads(img)
+    variants = [(False, lambda L: img)] + [(True, lambda L, q=q: warp_paper(img, q, L)) for q in quads]
+    if _looks_like_photo(img, quads):
+        variants = variants[1:] + variants[:1]            # ảnh có nền: thử cắt tờ giấy trước
+    for cropped, get in variants:
+        results = []
+        for lid, L in LAYOUTS.items():
+            if L["align"] != "markers":
+                continue
+            out, n, r = _fit_rot(get(L), L, rotation)
+            results.append((lid, out, n, r, n / len(L["markers"]), cropped))
+        valid = [x for x in results if marker_ok(x[2], LAYOUTS[x[0]])]
+        if not valid:
+            continue
+        best = max(valid, key=lambda x: (x[2], x[4]))
+        if best[2] <= 4 and any(x[2] >= 5 for x in results):
+            continue                                       # bằng chứng yếu và có mẫu khác khớp nhiều hơn
+        return best
+    return None
 
 
 @st.cache_data(show_spinner="Đang nhận diện mẫu phiếu...")
 def detect_cached(data, rotation):
     """Bản có nhớ kết quả của detect_layout (nhận diện mất vài giây, không cần chạy lại
-    mỗi khi chỉnh thanh trượt). Chỉ lưu (id mẫu, góc xoay)."""
+    mỗi khi chỉnh thanh trượt). Chỉ lưu (id mẫu, góc xoay, đã cắt tờ giấy)."""
     found = detect_layout(load_image(data), rotation)
-    return None if found is None else (found[0], found[3])
+    return None if found is None else (found[0], found[3], found[5])
 
 
 _MASKS = {}
@@ -488,7 +624,7 @@ def file_sig(data):
     return hashlib.md5(data).hexdigest()
 
 
-def grade_batch(files, L, key, key_sheet, n_q, rotation, dark_level, fill_thr):
+def grade_batch(files, L, key, key_sheet, n_q, rotation, dark_level, fill_thr, key_crop=False):
     """Chấm lần lượt các phiếu học sinh, có thanh tiến trình.
 
     Mỗi phiếu chỉ giữ ảnh kết quả dạng JPG nén (~0,5 MB) thay vì ảnh nguyên kích thước
@@ -498,7 +634,8 @@ def grade_batch(files, L, key, key_sheet, n_q, rotation, dark_level, fill_thr):
     sheets = []
     for i, f in enumerate(files):
         bar.progress(i / total_files, text=f"Đang chấm {i + 1}/{total_files}: {f.name}")
-        img, n_mk, _ = fit_sheet(load_image(f.getvalue()), L, rotation)   # đúng mẫu của phiếu đáp án
+        img, n_mk, _, _ = fit_sheet(load_image(f.getvalue()), L, rotation,
+                                    prefer_crop=key_crop)               # đúng mẫu của phiếu đáp án
         stu = read_sheet(img, L, dark_level, fill_thr)
         out, ok, bad, total, score = grade(img, L, stu, key, n_q)
 
@@ -620,6 +757,7 @@ def main():
     key_file = st.file_uploader("Phiếu đáp án", type=["jpg", "jpeg", "png"], key="key")
 
     key = key_sheet = None
+    key_crop = False
     if key_file:
         raw = load_image(key_file.getvalue())
         if L is None:                                            # tự nhận diện
@@ -628,16 +766,17 @@ def main():
                 st.error("Không nhận diện được mẫu phiếu. Hãy chụp thẳng, thấy rõ cả 4 ô vuông đen ở "
                          "4 góc phiếu, hoặc chọn mẫu phiếu thủ công ở thanh bên.")
                 return
-            lid, rot_found = found
+            lid, rot_found, key_crop = found
             L = LAYOUTS[lid]
             hint.empty()
             n_q = n_q_input(nq_slot, L, lid)
-            key_img, n_mk, rot_used = fit_sheet(raw, L, rot_found)
+            key_img, n_mk, rot_used, key_crop = fit_sheet(raw, L, rot_found, prefer_crop=key_crop)
         else:
-            key_img, n_mk, rot_used = fit_sheet(raw, L, rotation)
-        st.info(f"Mẫu phiếu: **{L['name']}**  •  ảnh đã tự xoay {rot_used}°  •  "
-                f"khớp {n_mk}/{len(L['markers'])} ô định vị" if L["markers"]
-                else f"Mẫu phiếu: **{L['name']}**")
+            key_img, n_mk, rot_used, key_crop = fit_sheet(raw, L, rotation)
+        st.info(f"Mẫu phiếu: **{L['name']}**  •  "
+                + ("đã tự tìm và làm phẳng tờ phiếu  •  " if key_crop else "")
+                + f"ảnh đã tự xoay {rot_used}°  •  khớp {n_mk}/{len(L['markers'])} ô định vị"
+                if L["markers"] else f"Mẫu phiếu: **{L['name']}**")
 
         key_sheet = read_sheet(key_img, L, dark_level, fill_thr)
         key = answer_key(key_sheet, L)
@@ -680,7 +819,7 @@ def main():
            tuple((f.name, file_sig(f.getvalue())) for f in stu_files))
     batch = st.session_state.get("batch")
     if batch is None or batch["sig"] != sig:
-        batch = grade_batch(stu_files, L, key, key_sheet, n_q, rotation, dark_level, fill_thr)
+        batch = grade_batch(stu_files, L, key, key_sheet, n_q, rotation, dark_level, fill_thr, key_crop)
         batch["sig"] = sig
         st.session_state["batch"] = batch
         st.session_state["view_idx"] = 0

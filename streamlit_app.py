@@ -8,12 +8,18 @@ Chạy:
 Muốn thêm mẫu phiếu mới: viết 1 hàm tạo toạ độ ô (như layout_a5_50 / layout_120)
 rồi thêm vào dict LAYOUTS. Dùng mục "Kiểm tra căn chỉnh" trong app để chỉnh toạ độ.
 
-Bản này: tự nhận diện mẫu phiếu (dựa vào các ô vuông đen định vị), tự xoay ảnh về đúng chiều,
+Bản này: tự nhận diện mẫu phiếu bgd 2026 (dựa vào các ô vuông đen định vị), tự xoay ảnh về đúng chiều,
 tự tìm / làm phẳng / cắt tờ phiếu trong ảnh chụp, và hỗ trợ phiếu TLTN 3 phần (mẫu "bgd":
 Phần I nhiều lựa chọn, Phần II Đúng/Sai, Phần III trả lời số) với thang điểm chỉnh được.
+
+Có thêm phiếu TLTN Văn Hiến (50 câu, đánh dấu X / Ⓧ / tô đen) - cả tờ A4 hoặc đã cắt phần trên.
+Muốn tạo PDF phiếu Văn Hiến cần reportlab (pip install reportlab). Font dùng chung với các phiếu khác
+(register_fonts trong tao_phieu_120.py); nếu thiếu thì dùng Times New Roman / Liberation Serif.
 """
+import base64
 import hashlib
 import io
+import os
 import re
 import zipfile
 from decimal import Decimal, InvalidOperation
@@ -236,6 +242,301 @@ def layout_bgd():
     }
 
 
+# ---- Phiếu TLTN Văn Hiến (50 câu, mỗi đáp án là một ô vuông: ĐÁNH DẤU X = chọn, Ⓧ = bỏ chọn, tô đen ● = chọn lại) ----
+# Toạ độ đo trực tiếp từ file PDF mẫu (pt, gốc ở góc trên trái, khổ A4); VH_S đổi pt -> px khi chấm (8 px/mm).
+# Từ cùng một bộ toạ độ: vh_make_pdf_bytes() vẽ phiếu PDF để in, layout_vanhien() cho toạ độ để chấm.
+VH_PW, VH_PH = 595.44, 841.68            # khổ A4 (pt); mọi toạ độ dưới đây tính theo pt, gốc ở góc trên trái
+VH_S = 203.2 / 72                     # pt -> px khi chấm (8 px/mm)
+
+# ---- ô đáp án -------------------------------------------------------------------------
+VH_BLOCK_X0 = [[74.52, 93.4, 112.3, 131.2], [169.0, 187.9, 206.8, 225.6], [263.3, 282.1, 301.0, 319.8],
+            [357.6, 376.4, 395.3, 414.6], [452.9, 471.7, 490.6, 509.4]]
+VH_ROW_TOP0, VH_ROW_PITCH = 551.76, 19.85
+VH_BOX_W, VH_BOX_H = 15.0, 16.5
+
+# ---- ô vuông / thanh đen định vị (toạ độ tâm phần mực) ---------------------------------------
+VH_SQUARES = [(42.0, 38.8), (554.0, 38.8), (42.0, 327.2), (554.0, 327.2), (42.0, 789.3), (554.0, 789.3)]
+VH_SQ_SIZE = 12.8
+VH_DASH_TOP = [(x, 545.8) for x in (63.4, 157.9, 252.3, 346.5, 441.9)]
+VH_DASH_BOT = [(x, 763.6) for x in (157.9, 252.3, 346.5, 441.9, 536.1)]
+VH_DASHES = VH_DASH_TOP + VH_DASH_BOT
+VH_CUT_Y = 300.0                      # nếu đã cắt bỏ phần trên (dòng kéo cắt ở y ~ 289 pt)
+
+# ---- khung bảng (x0, y0, x1, y1) ----------------------------------------------------------------
+VH_HLINES = [(52.32, 54.1, 546.1), (143.66, 54.1, 546.1), (199.34, 54.1, 546.1), (268.85, 54.1, 546.1),
+          (340.73, 54.1, 546.1), (410.23, 54.1, 546.1), (421.63, 54.1, 224.2), (492.91, 54.1, 546.1),
+          (531.67, 54.1, 546.1), (769.92, 54.1, 546.1)]
+VH_VLINES = [(54.12, 52.6, 268.6), (54.12, 341.0, 492.7), (54.12, 531.9, 769.7),
+          (129.74, 421.9, 492.7),
+          (224.21, 52.6, 143.4), (224.21, 199.6, 268.6), (224.21, 341.0, 492.7),
+          (356.23, 199.6, 268.6), (356.23, 341.0, 410.0),
+          (451.54, 52.6, 143.4), (451.54, 199.6, 268.6), (451.54, 341.0, 410.0),
+          (545.88, 52.6, 268.6), (545.88, 341.0, 492.7), (545.88, 531.9, 769.7)]
+
+VH_DOTS_1 = "   Họ và tên SV: .................................................................................. Ngày sinh: ..............................."
+VH_DOTS_2 = "   MSSV: ................................. Ngành: .......................................................... Lớp: ............................"
+VH_CUTLINE = "- " * 65 + "-"
+# (x, baseline, cỡ, font, chữ)   font: R = Times thường, B = Times đậm
+VH_TEXTS = [
+    (81.1, 120.9, 10, "B", "TRUNG TÂM KHẢO THÍ"), (70.9, 132.4, 10, "B", "VÀ ĐẢM BẢO CHẤT LƯỢNG"),
+    (292.1, 63.6, 12, "B", "PHIẾU TRẢ LỜI"), (260.2, 77.4, 12, "B", "THI KẾT THÚC HỌC PHẦN"),
+    (261.2, 90.1, 11, "R", "(Áp dụng cho bài thi Trắc nghiệm)"),
+    (224.4, 102.7, 11, "R", "   Học kỳ: .............  Năm học: .........................."),
+    (224.4, 115.5, 11, "R", "   Tên học phần: ..............................................."),
+    (224.4, 128.1, 11, "R", "   Ngày thi: ......................................................."),
+    (224.4, 140.8, 11, "R", "   Phòng thi: ......................................................"),
+    (479.6, 77.2, 12, "R", "Ký hiệu"), (454.7, 89.2, 10, "R", "BM08.TTKT&ĐBCL"), (479.4, 102.5, 12, "R", "(TLTN)"),
+    (54.4, 168.5, 12, "R", VH_DOTS_1), (54.4, 196.1, 12, "R", VH_DOTS_2),
+    (100.8, 210.4, 12, "R", "Cán bộ coi thi 1"), (88.6, 224.2, 12, "R", "(Ký và ghi rõ họ tên)"),
+    (251.8, 210.4, 12, "R", "Cán bộ coi thi 2"), (239.6, 224.2, 12, "R", "(Ký và ghi rõ họ tên)"),
+    (388.6, 210.4, 12, "R", "Mã đề"), (476.6, 210.4, 12, "R", "Số phách"),
+    (77.2, 295.4, 12, "B", VH_CUTLINE),
+    (100.8, 351.8, 12, "R", "Cán bộ coi thi 1"), (88.6, 365.6, 12, "R", "(Ký và ghi rõ họ tên)"),
+    (251.8, 351.8, 12, "R", "Cán bộ coi thi 2"), (239.6, 365.6, 12, "R", "(Ký và ghi rõ họ tên)"),
+    (388.6, 351.8, 12, "R", "Mã đề"), (476.6, 351.8, 12, "R", "Số phách"),
+    (92.4, 421.4, 12, "R", "ĐIỂM KẾT LUẬN"), (336.9, 421.4, 12, "R", "H"), (345.6, 421.4, 12, "B", "ướng dẫn trả lời:"),
+    (224.4, 442.0, 12, "R", "   - Đánh dấu"), (302.7, 442.0, 12, "R", "  vào phương án được cho là đúng nhất"),
+    (224.4, 464.0, 12, "R", "   - Đánh dấu"), (307.4, 464.0, 12, "R", " khi muốn bỏ phương án đã chọn"),
+    (224.4, 488.0, 12, "R", "   - Tô đen"), (309.3, 488.0, 12, "R", "khi muốn chọn lại phương án đã bỏ"),
+    (85.6, 432.7, 12, "R", "Số"), (166.7, 432.7, 12, "R", "Chữ"), (273.8, 522.5, 12, "B", "BÀI LÀM"),
+]
+VH_LETTER_X = [[78.1, 97.5, 115.9, 134.9], [172.7, 191.9, 210.4, 229.2], [266.9, 286.2, 304.8, 323.6],
+            [361.3, 380.5, 399.3, 418.8], [456.7, 475.9, 494.4, 513.2]]
+VH_NUM_X = [61.0, 152.5, 246.9, 341.2, 436.5]
+
+VH_LOGO_B64 = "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"
+
+VH_FONT_FILES = {
+    "R": ["C:/Windows/Fonts/times.ttf", "/Library/Fonts/Times New Roman.ttf",
+          "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
+          "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+          "/usr/share/fonts/truetype/liberation2/LiberationSerif-Regular.ttf",
+          "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
+          "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", "/usr/share/fonts/dejavu/DejaVuSerif.ttf"],
+    "B": ["C:/Windows/Fonts/timesbd.ttf", "/Library/Fonts/Times New Roman Bold.ttf",
+          "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf",
+          "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
+          "/usr/share/fonts/truetype/liberation2/LiberationSerif-Bold.ttf",
+          "/usr/share/fonts/liberation/LiberationSerif-Bold.ttf",
+          "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf", "/usr/share/fonts/dejavu/DejaVuSerif-Bold.ttf"],
+}
+
+
+def _vh_register(times=None, times_bold=None):
+    """Đăng ký font Times New Roman (hoặc Liberation Serif / DejaVu Serif) cho reportlab.
+    Thứ tự tìm: đường dẫn chỉ định -> cạnh app (thư mục fonts/ hoặc cùng thư mục) -> font hệ thống."""
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    here = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
+    local = {"R": ["times.ttf", "Times New Roman.ttf", "LiberationSerif-Regular.ttf", "DejaVuSerif.ttf"],
+             "B": ["timesbd.ttf", "Times New Roman Bold.ttf", "LiberationSerif-Bold.ttf", "DejaVuSerif-Bold.ttf"]}
+    names = {}
+    for key, given in (("R", times), ("B", times_bold)):
+        cands = ([given] if given else []) + [os.path.join(d, n) for n in local[key] for d in (here, os.path.join(here, "fonts"))] \
+            + VH_FONT_FILES[key]
+        path = next((p for p in cands if p and os.path.exists(p)), None)
+        if not path:
+            try:                                    # cách cuối: font DejaVu đi kèm matplotlib
+                import matplotlib
+                d = os.path.join(matplotlib.get_data_path(), "fonts", "ttf")
+                p = os.path.join(d, "DejaVuSerif.ttf" if key == "R" else "DejaVuSerif-Bold.ttf")
+                path = p if os.path.exists(p) else None
+            except Exception:
+                path = None
+        if not path:
+            raise RuntimeError("Không tìm thấy font Times New Roman / Liberation Serif. Hãy chép times.ttf và "
+                               "timesbd.ttf vào thư mục fonts/ cạnh app (hoặc cài gói fonts-liberation).")
+        if "VH-" + key not in pdfmetrics.getRegisteredFontNames():
+            pdfmetrics.registerFont(TTFont("VH-" + key, path))
+        names[key] = "VH-" + key
+    return names
+
+
+
+def _vh_fonts(times=None, times_bold=None):
+    """Chọn bộ font cho PDF: ưu tiên font chung của các phiếu khác (register_fonts của tao_phieu_120: 'sans'/'sansb'),
+    để phiếu Văn Hiến cùng kiểu chữ với phiếu TN / TLTN 2026. Không có thì dùng Times New Roman / Liberation Serif.
+    Trả về (font, hệ số co chữ theo chiều ngang %): font sans rộng hơn Times nên co ~88% cho vừa bố cục gốc."""
+    reg = getattr(phieu_pdf, "register_fonts", None)
+    if reg and not (times or times_bold):
+        try:
+            fs = reg()
+            return {"R": fs["sans"], "B": fs["sansb"]}, 88
+        except (Exception, SystemExit):
+            pass
+    return _vh_register(times, times_bold), 100
+
+
+_VH_COLS = [(54.12, 224.21), (224.21, 356.23), (356.23, 451.54), (451.54, 545.88)]
+_VH_CENTER_COL = {"TRUNG TÂM KHẢO THÍ", "VÀ ĐẢM BẢO CHẤT LƯỢNG", "Cán bộ coi thi 1", "Cán bộ coi thi 2",
+                  "(Ký và ghi rõ họ tên)", "Mã đề", "Số phách", "Ký hiệu", "BM08.TTKT&ĐBCL", "(TLTN)",
+                  "ĐIỂM KẾT LUẬN"}
+_VH_CENTER_FIX = {"PHIẾU TRẢ LỜI": (224.21, 451.54), "THI KẾT THÚC HỌC PHẦN": (224.21, 451.54),
+                  "(Áp dụng cho bài thi Trắc nghiệm)": (224.21, 451.54), "Số": (54.12, 129.74),
+                  "Chữ": (129.74, 224.21), "BÀI LÀM": (54.12, 545.88)}
+
+
+def _vh_draw_texts(c, f, scale, Y):
+    """Vẽ chữ của phiếu. Chữ căn giữa theo ô (như bản gốc), chữ căn trái tự co lại nếu rộng hơn chỗ trống
+    (tới nét dọc kế tiếp, hoặc tới chữ đứng sau cùng dòng) để đổi font không bị đè lên khung / ký hiệu."""
+    from reportlab.pdfbase import pdfmetrics
+    for i, (x, base, size, fk, s) in enumerate(VH_TEXTS):
+        fn = f[fk]
+        key = s.strip()
+        centre = None
+        if key in _VH_CENTER_FIX:
+            a, b = _VH_CENTER_FIX[key]
+            centre = (a + b) / 2
+        elif key in _VH_CENTER_COL:
+            a, b = next(col for col in _VH_COLS if col[0] <= x < col[1])
+            centre = (a + b) / 2
+        w0 = pdfmetrics.stringWidth(key if centre else s.lstrip(" "), fn, size) * scale / 100
+        if centre is not None:                          # căn giữa, không rộng hơn chữ gốc quá 5%
+            cap = 2 * (centre - x) * 1.05
+            k = min(1.0, cap / w0) if w0 else 1.0
+            c.saveState()
+            t = c.beginText()
+            t.setFont(fn, size)
+            t.setHorizScale(scale * k)
+            t.setTextOrigin(centre - w0 * k / 2, Y(base))
+            t.textOut(key)
+            c.drawText(t)
+            c.restoreState()
+            continue
+        lead = len(s) - len(s.lstrip(" "))              # khoảng trắng đầu dòng (bản gốc dùng để thụt lề)
+        x0, txt = x + lead * 0.25 * size, s.lstrip(" ")
+        if txt.startswith("- -"):                       # dòng kéo cắt: ép về đúng bề dài gốc (~459 pt)
+            natural = pdfmetrics.stringWidth(txt, fn, size)
+            k, cap = 1.0, None
+            t_scale = 458.7 / natural * 100
+        else:
+            vx = [v for v, y0, y1 in VH_VLINES if y0 - 1 <= base <= y1 + 1 and v > x0 + 5]
+            cap = (min(vx) - 4 if vx else VH_PW - 20) - x0
+            nxt = next((nx for nx, nb, *_ in VH_TEXTS[i + 1:i + 2] if abs(nb - base) < 0.5 and nx > x0), None)
+            if nxt is not None:                          # còn chữ khác cùng dòng (hoặc ký hiệu X / Ⓧ / ●)
+                cap = min(cap, nxt - (7 if base in (442.0, 464.0, 488.0) else 1) - x0)
+            w = pdfmetrics.stringWidth(txt, fn, size) * scale / 100
+            t_scale = scale * min(1.0, cap / w) if w else scale
+        c.saveState()
+        t = c.beginText()
+        t.setFont(fn, size)
+        t.setHorizScale(t_scale)
+        t.setTextOrigin(x0, Y(base))
+        t.textOut(txt)
+        c.drawText(t)
+        c.restoreState()
+
+
+def _vh_box_rects():
+    """[(q, [(x0, top) của A,B,C,D])] cho 50 câu."""
+    out = []
+    for b in range(5):
+        for r in range(10):
+            out.append((b * 10 + r + 1, [(x0, VH_ROW_TOP0 + r * VH_ROW_PITCH) for x0 in VH_BLOCK_X0[b]]))
+    return out
+
+
+def vh_make_pdf_bytes(times=None, times_bold=None, with_logo=True):
+    """PDF A4 phiếu TLTN Văn Hiến (50 câu, đánh dấu X), vẽ từ cùng bộ toạ độ dùng để chấm."""
+    from reportlab.lib.utils import ImageReader          # nhập muộn: thiếu reportlab thì app vẫn chấm bình thường
+    from reportlab.pdfgen import canvas
+    f, fscale = _vh_fonts(times, times_bold)
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=(VH_PW, VH_PH))
+    c.setTitle("Phiếu trả lời trắc nghiệm TLTN - BM08.TTKT&ĐBCL")
+    Y = lambda y: VH_PH - y
+
+    # khung bảng
+    c.setStrokeGray(0)
+    c.setLineWidth(0.5)
+    for y, x0, x1 in VH_HLINES:
+        c.line(x0, Y(y), x1, Y(y))
+    for x, y0, y1 in VH_VLINES:
+        c.line(x, Y(y0), x, Y(y1))
+
+    # ô vuông + thanh đen định vị
+    c.setFillGray(0)
+    for cx, cy in VH_SQUARES:
+        c.rect(cx - VH_SQ_SIZE / 2, Y(cy) - VH_SQ_SIZE / 2, VH_SQ_SIZE, VH_SQ_SIZE, stroke=0, fill=1)
+    for cx, cy in VH_DASHES:
+        h = 2.8 if cy < 600 else 3.2
+        c.rect(cx - 5.15, Y(cy) - h / 2, 10.3, h, stroke=0, fill=1)
+
+    # chữ
+    c.setFillGray(0)
+    _vh_draw_texts(c, f, fscale, Y)
+    c.setFont("ZapfDingbats", 16)                         # ✂
+    c.drawString(54.1, Y(295.4), "\x22")
+    if with_logo:
+        c.drawImage(ImageReader(io.BytesIO(base64.b64decode(VH_LOGO_B64))), 119.4, Y(100.1), 39.5, 36.0)
+
+    # ký hiệu trong phần hướng dẫn: x  /  Ⓧ  /  ●
+    c.setLineWidth(1.3)
+    c.line(296.6, Y(442.0 - 1.2), 302.0, Y(442.0 - 6.6))
+    c.line(296.6, Y(442.0 - 6.6), 302.0, Y(442.0 - 1.2))
+    c.setLineWidth(0.7)
+    c.circle(298.6, Y(460.2), 5.4, stroke=1, fill=0)
+    c.setLineWidth(0.9)
+    c.line(296.2, Y(457.8), 301.0, Y(462.6))
+    c.line(296.2, Y(462.6), 301.0, Y(457.8))
+    c.circle(297.6, Y(484.2), 4.4, stroke=0, fill=1)
+
+    # tiêu đề cột A B C D, số câu
+    c.setFont(f["B"], 12)
+    for b in range(5):
+        for letter, x in zip("ABCD", VH_BLOCK_X0[b]):                # căn giữa chữ A-D theo tâm ô
+            c.drawCentredString(x + VH_BOX_W / 2, Y(542.9), letter)
+    c.setFont(f["B"], 11)
+    for b in range(5):
+        for r in range(10):
+            q = b * 10 + r + 1
+            c.drawString(58.2 if q == 10 else VH_NUM_X[b], Y(565.1 + r * 19.86), str(q))
+
+    # 200 ô đáp án: viền xám + chữ Ⓧ mờ (gợi ý) bên trong
+    for q, boxes in _vh_box_rects():
+        for x0, top in boxes:
+            c.setStrokeGray(0.498)
+            c.setLineWidth(0.96)
+            c.rect(x0, Y(top + VH_BOX_H), VH_BOX_W, VH_BOX_H, stroke=1, fill=0)
+            cx, cy = x0 + VH_BOX_W / 2, Y(top + VH_BOX_H / 2)
+            c.setStrokeGray(0.949)
+            c.setLineWidth(0.7)
+            c.circle(cx, cy, 5.2, stroke=1, fill=0)
+            c.line(cx - 2.6, cy - 2.6, cx + 2.6, cy + 2.6)
+            c.line(cx - 2.6, cy + 2.6, cx + 2.6, cy - 2.6)
+    c.showPage()
+    c.save()
+    return buf.getvalue()
+
+
+
+
+def layout_vanhien(cut=False):
+    """cut=False: ảnh cả tờ A4;  cut=True: ảnh chỉ còn phần dưới (đã cắt theo dòng kéo)."""
+    y0 = VH_CUT_Y if cut else 0.0
+    k = lambda x, y: (x * VH_S, (y - y0) * VH_S)
+    pos = {}
+    for q, boxes in _vh_box_rects():
+        pos[q] = [k(x0 + VH_BOX_W / 2, top + VH_BOX_H / 2) for x0, top in boxes]
+    marks = [m for m in VH_SQUARES + VH_DASHES if m[1] > y0]
+    return {
+        "name": "Phiếu TLTN Văn Hiến (50 câu, đánh dấu X) - " + ("đã cắt phần trên" if cut else "cả tờ A4"),
+        "size": (round(VH_PW * VH_S), round((VH_PH - y0) * VH_S)),
+        "align": "markers",
+        "markers": [k(x, y) for x, y in marks],
+        "marker_wh": ((20, 60), (5, 50)), "marker_tol": 70, "marker_kernel": 61,
+        "channel": "gray",
+        "mark": "x",                                # kiểu đánh dấu: X / Ⓧ / tô đen
+        "n_q": 50,
+        "pos": pos,
+        "box": (VH_BOX_W * VH_S, VH_BOX_H * VH_S),
+        "ring": (27, 29),
+        "ids": {},                                   # phiếu không có ô tô số báo danh / mã đề
+        "txt_score": (*k(64, 481), 2.0),            # ô "Số" (ĐIỂM)
+        "txt_right": (*k(140, 470), 1.3),           # ô "Chữ": số câu đúng / tổng
+    }
+
+
 LAYOUTS = {}
 if phieu_tn:
     for _n in phieu_tn.SIZES:
@@ -244,6 +545,8 @@ LAYOUTS.update({"a4_120": layout_a4_120(), "a5_50": layout_a5_50(),
                 "p120": layout_120(), "p40": layout_40(), "bgd": layout_bgd()})
 if phieu_bgd:
     LAYOUTS["bgd26"] = phieu_bgd.grader_layout()
+LAYOUTS["vh50"] = layout_vanhien(cut=False)       # phiếu Văn Hiến cả tờ A4
+LAYOUTS["vh50c"] = layout_vanhien(cut=True)       # phiếu Văn Hiến đã cắt bỏ phần trên (theo dòng kéo cắt)
 
 
 # ----------------------------------------------------------------------------
@@ -543,7 +846,88 @@ def fill_ratio(dark, cx, cy, rx, ry, shift):
     return best
 
 
+_XM = {}
+
+
+def _x_masks(iw, ih):
+    """Mặt nạ trong ô: đường chéo (nét X) và vành tròn ngoài đường chéo (nét khoanh Ⓧ)."""
+    if (iw, ih) not in _XM:
+        yy, xx = np.mgrid[0:ih, 0:iw]
+        u, v = (xx + 0.5) / iw, (yy + 0.5) / ih
+        diag = (np.abs(v - u) < 0.16) | (np.abs(v - (1 - u)) < 0.16)
+        r = np.hypot((u - 0.5) / 0.5, (v - 0.5) / 0.5)
+        _XM[(iw, ih)] = (diag, (r > 0.72) & (r < 1.05) & ~diag)
+    return _XM[(iw, ih)]
+
+
+def read_sheet_x(warped, L, dark_level=150, ink_thr=0.07):
+    """Phiếu đánh dấu X:  X = chọn;  Ⓧ (khoanh tròn) = bỏ chọn;  tô đen ● = chọn lại.
+    Mỗi ô được xếp vào: none / mark (X) / black (tô đen) / cancel (Ⓧ).
+    Câu được tính là đã chọn ở các ô mark hoặc black; ô cancel bị loại."""
+    dark = normalize_gray(to_gray(warped, L)) < (dark_level - 45)   # mực bút đậm hơn viền ô xám
+    bw, bh = L["box"]
+    iw, ih = int(round(bw)) - 12, int(round(bh)) - 12
+    diag, ring = _x_masks(iw, ih)
+    H_, W_ = dark.shape
+    qs = range(1, L["n_q"] + 1)
+
+    def patch(x0, y0, x1, y1):
+        x0, y0, x1, y1 = int(round(x0)), int(round(y0)), int(round(x1)), int(round(y1))
+        if x0 < 0 or y0 < 0 or x1 > W_ or y1 > H_ or x1 <= x0 or y1 <= y0:
+            return None
+        return dark[y0:y1, x0:x1]
+
+    feat = {}
+    for q in qs:
+        for i, (cx, cy) in enumerate(L["pos"][q]):
+            ix, iy = int(round(cx - iw / 2)), int(round(cy - ih / 2))
+            inner = patch(ix, iy, ix + iw, iy + ih)                      # kích thước cố định iw x ih
+            if inner is None or inner.shape != (ih, iw):
+                feat[(q, i)] = (0.0, 0.0, [0.0] * 4)
+                continue
+            sides = []
+            for sx, sy in ((-1, 0), (1, 0), (0, -1), (0, 1)):          # 4 cạnh: giữa mỗi cạnh, bề ngang +-5 px
+                if sx:
+                    p = patch(cx + sx * bw / 2 - 5, cy - 0.2 * bh, cx + sx * bw / 2 + 5, cy + 0.2 * bh)
+                else:
+                    p = patch(cx - 0.2 * bw, cy + sy * bh / 2 - 5, cx + 0.2 * bw, cy + sy * bh / 2 + 5)
+                sides.append(0.0 if p is None else float(p.mean()))
+            feat[(q, i)] = (float(inner.mean()), float(inner[ring].mean()), sides)
+
+    # mức "nền" của cả phiếu (viền in, lệch căn chỉnh) -> trừ đi để không nhận nhầm
+    ink0 = float(np.median([f[0] for f in feat.values()]))
+    side0 = float(np.median([s for f in feat.values() for s in f[2]]))
+    ring0 = float(np.median([f[1] for f in feat.values()]))
+
+    fills, marks, cancel, states = {}, {}, [], {}
+    for q in qs:
+        fq, mq, sq = [], [], []
+        for i in range(4):
+            ink, rg, sides = feat[(q, i)]
+            ink, rg = ink - ink0, rg - ring0
+            n_sides = sum(1 for s_ in sides if s_ - side0 > 0.20)
+            if ink >= 0.55:
+                st_ = "black"
+            elif n_sides >= 3 or (rg >= 0.40 and ink >= ink_thr):
+                st_ = "cancel"
+            elif ink >= ink_thr:
+                st_ = "mark"
+            else:
+                st_ = "none"
+            sq.append(st_)
+            active = st_ in ("mark", "black")
+            fq.append(ink if active else 0.0)
+            if active:
+                mq.append(LETTERS[i])
+        fills[q], marks[q], states[q] = fq, mq, sq
+        if "cancel" in sq:
+            cancel.append(q)
+    return {"fills": fills, "marks": marks, "made": "", "sbd": "", "states": states, "cancel": cancel}
+
+
 def read_sheet(warped, L, dark_level=150, fill_thr=0.5):
+    if L.get("mark") == "x":                    # phiếu Văn Hiến: ở đây fill_thr là độ nhạy dấu X
+        return read_sheet_x(warped, L, dark_level, fill_thr)
     dark = normalize_gray(to_gray(warped, L)) < dark_level
     rx, ry = L["bubble"]
     fills = {q: [fill_ratio(dark, x, y, rx, ry, L["shift"]) for (x, y) in L["pos"][q]]
@@ -850,6 +1234,10 @@ def overlay_grid(img, L):
     for q in L["pos"]:
         for x, y in L["pos"][q]:
             cv2.circle(vis, (int(x), int(y)), 3, (255, 160, 0), -1)
+            if L.get("box"):                                  # phiếu ô vuông: vẽ cả khung ô
+                bw, bh = L["box"]
+                cv2.rectangle(vis, (int(x - bw / 2), int(y - bh / 2)), (int(x + bw / 2), int(y + bh / 2)),
+                              (255, 160, 0), 1)
     for xs, ys, _, _ in L["ids"].values():
         for x in xs:
             for y in ys:
@@ -892,6 +1280,7 @@ def print_panel(current):
             forms[f"tn{n}"] = f"TN-{n}: {n} câu ({'1/2 A4' if n <= 50 else '1 tờ A4'})"
     if phieu_bgd:
         forms["bgd26"] = "TLTN 2026 đen trắng: I 40 câu A-D • II 8 câu Đúng/Sai • III 6 câu trả lời số (1 tờ A4)"
+    forms["vh50"] = "TLTN Văn Hiến: 50 câu, đánh dấu X (1 tờ A4)"
     if phieu_pdf:
         forms["a4_120"] = "A4-120-BGD: 120 câu (mẫu cũ, 1 tờ A4)"
     if not forms:
@@ -899,14 +1288,18 @@ def print_panel(current):
                  "Hãy để các file này cùng thư mục với app.py.")
         return
     keys = list(forms)
+    current = "vh50" if current == "vh50c" else current          # phiếu cắt và phiếu cả tờ in cùng 1 file
     fid = st.selectbox("Loại phiếu cần in", keys, index=keys.index(current) if current in keys else 0,
                        format_func=forms.get)
-    is_tn, is_bgd = fid.startswith("tn"), fid == "bgd26"
+    is_tn, is_bgd, is_vh = fid.startswith("tn"), fid == "bgd26", fid == "vh50"
     n = int(fid[2:]) if is_tn else 120
     half = is_tn and n <= 50
     two_up = st.checkbox("In 2 phiếu trên 1 tờ A4 (cắt đôi)", value=True) if half else False
     if half:
         st.caption("Phiếu 1/2 A4 có khổ A5 ngang. Tích ô trên để in 2 phiếu/tờ A4 rồi cắt theo đường nét đứt.")
+    if is_vh:
+        st.caption("Phiếu Văn Hiến khổ A4, 50 câu. Học sinh đánh dấu X vào ô chọn, Ⓧ để bỏ, tô đen để chọn lại. "
+                   "Cần reportlab; font dùng chung với các phiếu khác (tao_phieu_120.register_fonts).")
     if is_bgd:
         st.caption("Phiếu 3 phần khổ A4, toàn bộ nét đen (không dùng mực màu). Mặt trước ghi 'đọc hướng dẫn "
                    "ở mặt sau', hãy in kèm hướng dẫn của nhà trường nếu cần.")
@@ -917,6 +1310,8 @@ def print_panel(current):
                 data = phieu_tn.make_pdf_bytes(n, two_up)
             elif is_bgd:
                 data = phieu_bgd.make_pdf_bytes()
+            elif is_vh:
+                data = vh_make_pdf_bytes()
             else:
                 data = phieu_pdf.make_pdf_bytes("A4-120-BGD")
             st.session_state["pdf_phieu"] = (sig, data)
@@ -926,7 +1321,7 @@ def print_panel(current):
     saved = st.session_state.get("pdf_phieu")
     if saved and saved[0] == sig:
         st.download_button("⬇️ Tải phiếu (PDF)", saved[1],
-                           file_name=f"phieu_{'TN-' + str(n) if is_tn else 'TLTN-2026' if is_bgd else 'A4-120-BGD'}"
+                           file_name=f"phieu_{'TN-' + str(n) if is_tn else 'TLTN-2026' if is_bgd else 'TLTN_VanHien' if is_vh else 'A4-120-BGD'}"
                                      f"{'_2phieu' if two_up else ''}.pdf",
                            mime="application/pdf")
         st.caption("Khi in chọn **Kích thước thực (100%)**, không chọn 'Vừa trang'.")
@@ -961,6 +1356,17 @@ def n_q_input(slot, L, lid):
         return n1, dict(n2=n2, n3=n3, pt1=pt1, max2=max2, pt3=pt3, scale10=scale10)
 
 
+def thr_input(slot, L, lid):
+    """Thanh trượt ngưỡng nhận ô (tạo sau khi đã biết mẫu phiếu vì phiếu X dùng thang khác phiếu tô tròn)."""
+    with slot:
+        if L.get("mark") == "x":
+            v = st.slider("Độ nhạy nhận dấu X (tỉ lệ mực tối thiểu trong ô)", 0.02, 0.30, 0.07, 0.01,
+                          key=f"thr_{lid}", help="Giảm nếu bỏ sót dấu X nhạt; tăng nếu nhận nhầm vết bẩn.")
+            st.caption("Phiếu đánh dấu: **X** = chọn • **Ⓧ** (khoanh tròn) = bỏ chọn • **tô đen** = chọn lại.")
+            return float(v)
+        return float(st.slider("Ngưỡng nhận ô đã tô", 0.20, 0.90, 0.50, 0.05, key=f"thr_{lid}"))
+
+
 def file_sig(data):
     return hashlib.md5(data).hexdigest()
 
@@ -990,6 +1396,8 @@ def grade_batch(files, L, key, key_sheet, n_q, rotation, dark_level, fill_thr, k
             blank = [q for q in range(1, n_q + 1) if key[q] and not stu["marks"][q]]
             multi = [q for q in range(1, n_q + 1) if len(stu["marks"][q]) > 1]
             stray = [q for q in range(n_q + 1, L["n_q"] + 1) if stu["marks"][q]]
+            if stu.get("cancel"):
+                notes.append(("info", "Có ô đã bỏ chọn (Ⓧ) ở câu: " + fmt_q(stu["cancel"])))
             if blank:
                 notes.append(("info", "Bỏ trống câu: " + fmt_q(blank)))
             if multi:
@@ -1082,7 +1490,7 @@ def main():
                                help="'Tự động' sẽ tự xoay ảnh về đúng chiều. "
                                     "Chỉ chọn góc cụ thể nếu tự động bị sai.")
         rotation = AUTO if rot_opt == "Tự động" else rot_opt
-        fill_thr = st.slider("Ngưỡng nhận ô đã tô", 0.20, 0.90, 0.50, 0.05)
+        thr_slot = st.container()                     # thanh ngưỡng sẽ được điền sau (tuỳ mẫu phiếu)
         dark_level = st.slider("Độ đậm nét bút", 100, 200, 150, 5,
                                help="Tăng nếu học sinh tô nhạt (bút chì).")
         st.divider()
@@ -1092,11 +1500,15 @@ def main():
     lid = mode
     L = LAYOUTS.get(mode)
     n_q, cfg = n_q_input(nq_slot, L, lid) if L else (None, None)
-    hint = None
+    fill_thr = thr_input(thr_slot, L, lid) if L else None
+    hint = hint_thr = None
     if L is None:
         with nq_slot:
             hint = st.empty()
             hint.caption("Số câu của đề: sẽ hiện sau khi tải phiếu đáp án.")
+        with thr_slot:
+            hint_thr = st.empty()
+            hint_thr.caption("Ngưỡng nhận ô đã tô: sẽ hiện sau khi tải phiếu đáp án.")
 
     # ---------------- Bước 1 ----------------
     st.subheader("Bước 1 : Tải lên Phiếu Trả Lời Trắc Nghiệm Đáp Án")
@@ -1116,7 +1528,9 @@ def main():
             lid, rot_found, key_crop = found
             L = LAYOUTS[lid]
             hint.empty()
+            hint_thr.empty()
             n_q, cfg = n_q_input(nq_slot, L, lid)
+            fill_thr = thr_input(thr_slot, L, lid)
             key_img, n_mk, rot_used, key_crop = fit_sheet(raw, L, rot_found, prefer_crop=key_crop)
         else:
             key_img, n_mk, rot_used, key_crop = fit_sheet(raw, L, rotation)

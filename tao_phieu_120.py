@@ -63,10 +63,12 @@ FONT_CANDIDATES = {
                "/usr/share/fonts/dejavu/DejaVuSerif-Bold.ttf"],
 }
 ###############################
-def register_fonts():
-    pdfmetrics.registerFont(TTFont("Sans", os.path.join(FONT_DIR, "NotoSans-Regular.ttf")))
-    pdfmetrics.registerFont(TTFont("SansB", os.path.join(FONT_DIR, "NotoSans-Bold.ttf")))
-    return {"sans": "Sans", "sansb": "SansB"}
+def register_fonts(sans=None, sansb=None, serifb=None):
+    """Font dùng chung cho mọi phiếu (Noto Sans trong thư mục fonts/). Nhận thêm đường dẫn tuỳ chọn để
+    tương thích make_pdf_bytes / dòng lệnh; 'serifb' (chữ đậm trong khung lưu ý) dùng luôn Noto Sans Bold."""
+    pdfmetrics.registerFont(TTFont("Sans", sans or os.path.join(FONT_DIR, "NotoSans-Regular.ttf")))
+    pdfmetrics.registerFont(TTFont("SansB", sansb or os.path.join(FONT_DIR, "NotoSans-Bold.ttf")))
+    return {"sans": "Sans", "sansb": "SansB", "serifb": "SansB"}
 
 ###############################
 
@@ -308,3 +310,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    

@@ -576,10 +576,10 @@ def normalize_gray(gray, k=35):
     return np.clip(gray.astype(np.float32) / np.maximum(bg, 1) * 255, 0, 255).astype(np.uint8)
 
 
-def _align_markers(img, L):
-    """Nắn phiếu theo các ô vuông đen định vị. Trả về (ảnh đã nắn, số ô định vị khớp)."""
+def _align_once(resized, L, tol):
+    """Một lượt căn chỉnh: tìm ô định vị trong ảnh (đã đưa về khổ mẫu) và nắn bằng homography.
+    tol = khoảng cách tối đa (px) từ ô tìm thấy tới vị trí lý tưởng. Trả về (ảnh đã nắn, số ô khớp)."""
     W, H = L["size"]
-    resized = cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)
     norm = normalize_gray(cv2.GaussianBlur(to_gray(resized, L), (3, 3), 0), L.get("marker_kernel", 35))
     n, _, stats, cents = cv2.connectedComponentsWithStats((norm < 90).astype(np.uint8), connectivity=8)
     (wlo, whi), (hlo, hhi) = L.get("marker_wh", ((35, 80), (12, 45)))
@@ -588,7 +588,7 @@ def _align_markers(img, L):
              and stats[i][4] / float(stats[i][2] * stats[i][3]) > 0.8]
     src, dst = [], []
     for mx, my in L["markers"]:
-        best, bd = None, L.get("marker_tol", 80)
+        best, bd = None, tol
         for c in cands:
             d = np.hypot(c[0] - mx, c[1] - my)
             if d < bd:
@@ -602,6 +602,25 @@ def _align_markers(img, L):
             inliers = int(mask.sum()) if mask is not None else len(src)
             return cv2.warpPerspective(resized, M, (W, H), borderValue=(255, 255, 255)), inliers
     return resized, 0
+
+
+def _align_markers(img, L):
+    """Nắn phiếu theo các ô vuông đen định vị. Trả về (ảnh đã nắn, số ô định vị khớp).
+
+    Lượt 1 dùng dung sai thường (marker_tol). Nếu khớp chưa đủ tin cậy - hay gặp khi tờ giấy bị cong,
+    chụp xéo hoặc in co lệch tỉ lệ làm các ô lệch xa vị trí lý tưởng - thì khớp thô với dung sai gấp đôi,
+    nắn lại, rồi khớp tinh lần nữa với dung sai thường."""
+    W, H = L["size"]
+    resized = cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)
+    tol = L.get("marker_tol", 80)
+    out, n = _align_once(resized, L, tol)
+    if n < max(4, MIN_MARKER_RATIO * len(L["markers"])):
+        rough, n1 = _align_once(resized, L, tol * 2)
+        if n1 >= 4:
+            fine, n2 = _align_once(rough, L, tol)
+            if n2 > n:
+                return fine, n2
+    return out, n
 
 
 def _order_pts(p):
@@ -653,7 +672,8 @@ def _quad_sides(q):
 
 
 def _quad_ok(q, shape):
-    """Tứ giác có giống một tờ giấy A4/A5 không: đủ lớn, gần lồi, các góc ~90°, tỉ lệ cạnh ~1,41."""
+    """Tứ giác có giống một tờ giấy A4/A5 không: đủ lớn, gần lồi, các góc ~90°, tỉ lệ cạnh ~1,41
+    (nới xuống ~1,03 cho phiếu cắt bỏ một phần, vd. phiếu Văn Hiến cắt phách có tỉ lệ ~1,10)."""
     h, w = shape[:2]
     if not (0.12 * w * h <= cv2.contourArea(q.reshape(-1, 1, 2)) <= 0.985 * w * h):
         return False
@@ -663,14 +683,15 @@ def _quad_ok(q, shape):
         if not 50 <= np.degrees(np.arccos(np.clip(cosang, -1, 1))) <= 130:
             return False
     wd, ht = _quad_sides(q)
-    return 1.15 <= max(wd, ht) / max(min(wd, ht), 1e-6) <= 1.8
+    return 1.03 <= max(wd, ht) / max(min(wd, ht), 1e-6) <= 1.8
 
 
 def paper_quads(img, max_n=3):
     """Tìm các ứng viên tờ giấy trong ảnh. Trả về danh sách tứ giác (4x2, toạ độ ảnh gốc).
 
-    Hai cách: (1) tách vùng sáng bằng ngưỡng Otsu (giấy trắng trên nền tối);
-    (2) dùng đường biên (nền sáng gần màu giấy). Mỗi cách lấy vài vùng lớn nhất,
+    Ba cách: (1) tách vùng sáng bằng ngưỡng Otsu (giấy trắng trên nền tối);
+    (2) dùng đường biên (nền sáng gần màu giấy); (3) tách theo độ bão hòa màu (giấy trắng ít màu,
+    nền có màu như thảm xanh / bàn gỗ thì nhiều màu - cách này cứu các ảnh mà nền cũng khá sáng). Mỗi cách lấy vài vùng lớn nhất,
     bao lồi rồi xấp xỉ thành tứ giác."""
     h, w = img.shape[:2]
     sc = min(1.0, 1000.0 / max(h, w))
@@ -679,7 +700,11 @@ def paper_quads(img, max_n=3):
     close = np.ones((15, 15), np.uint8)
     _, m1 = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     m2 = cv2.dilate(cv2.Canny(gray, 20, 60), np.ones((5, 5), np.uint8))
-    masks = [cv2.morphologyEx(m, cv2.MORPH_CLOSE, close) for m in (m1, m2)]
+    sat = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2HSV)[:, :, 1], (7, 7), 0)
+    _, m3 = cv2.threshold(sat, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    m3 = cv2.bitwise_and(m3, (gray > 90).astype(np.uint8) * 255)          # giấy: ít màu và đủ sáng
+    m3 = cv2.morphologyEx(m3, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))   # bỏ nhiễu nhỏ
+    masks = [cv2.morphologyEx(m, cv2.MORPH_CLOSE, close) for m in (m1, m2, m3)]
     min_area = 0.12 * small.shape[0] * small.shape[1]
     quads = []
     for m in masks:
@@ -906,9 +931,11 @@ def read_sheet_x(warped, L, dark_level=150, ink_thr=0.07):
             ink, rg, sides = feat[(q, i)]
             ink, rg = ink - ink0, rg - ring0
             n_sides = sum(1 for s_ in sides if s_ - side0 > 0.20)
-            if ink >= 0.55:
+            # Ngưỡng đo trên phiếu thật: X nét thường ink <= ~0,16; Ⓧ (vòng tròn + X) ink ~0,22-0,26 và có mực
+            # trên vành ngoài; tô đen ink >= ~0,45.
+            if ink >= 0.40:
                 st_ = "black"
-            elif n_sides >= 3 or (rg >= 0.40 and ink >= ink_thr):
+            elif n_sides >= 3 or (rg >= 0.40 and ink >= ink_thr) or (ink >= 0.19 and rg >= 0.05):
                 st_ = "cancel"
             elif ink >= ink_thr:
                 st_ = "mark"
@@ -922,7 +949,7 @@ def read_sheet_x(warped, L, dark_level=150, ink_thr=0.07):
         fills[q], marks[q], states[q] = fq, mq, sq
         if "cancel" in sq:
             cancel.append(q)
-    return {"fills": fills, "marks": marks, "made": "", "sbd": "", "states": states, "cancel": cancel}
+    return {"fills": fills, "marks": marks, "made": "", "sbd": "", "states": states, "cancel": cancel, "feat": feat}
 
 
 def read_sheet(warped, L, dark_level=150, fill_thr=0.5):
